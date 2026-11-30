@@ -42,8 +42,7 @@ polling, or start an agent turn.
 
 A harness adapter can expose `send_message({target, message})` as a normal Open Responses function tool. Its handler
 would translate to REST, provide credentials and a stable retry key, and return the mailbox message ID in the
-function call output linked by `call_id`. Sending only enqueues work; it does not start a turn. Neither this wrapper
-nor `followup_task` is implemented by this example; there is no dependency on MCP, gRPC, Codex trace labels, or the
+function call output linked by `call_id`. Sending only enqueues work; it does not start a turn. The broker does not implement this wrapper or `followup_task`; there is no dependency on MCP, gRPC, Codex trace labels, or the
 OpenAI Responses Multi-agent beta item schema.
 
 ## Running the example
@@ -91,6 +90,9 @@ dynamic registration or multi-tenant security. Use a new database to change memb
 and message sizes, per-swarm pending count and page size; the message and event history have no retention policy. Database files may
 contain plaintext message content: keep the directory private.
 
-Not included: shared PostgreSQL and Kubernetes deployment, agent registration/controller lifecycle, tenant auth
-and policy, retention, tool registration and the CLI adapter, cross-harness transport tests, or Conversations item
-history integration. Treat these as follow-ups under #564, not as guarantees of this prototype.
+The [artifact handoff example](../../application_examples/swarm_handoff/README.md) shows how a harness builds on these
+routes with two client-executed function tools, separate Conversations, and Files/vector store search.
+
+Not included in the broker: a shared PostgreSQL backend, Kubernetes deployment, agent registration and controller
+lifecycle, tenant auth and policy, retention, or cross-harness interoperability. Under #564, add and verify the
+PostgreSQL mailbox before adding a Kubernetes deployment.
