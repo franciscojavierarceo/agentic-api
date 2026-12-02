@@ -16,7 +16,7 @@ from threading import Thread
 import time
 from uuid import uuid4
 
-from demo import API
+from demo import API, save_checkpoint
 
 
 class ModelFixture(BaseHTTPRequestHandler):
@@ -25,24 +25,40 @@ class ModelFixture(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        choice = request["tool_choice"]
-        name = choice["name"]
-        message = request["input"][-1]["content"]
-        prompt = message if isinstance(message, str) else message[0]["text"]
-        if name == "broadcast_artifact":
-            args = json.loads(prompt.split("exact IDs: ", 1)[1])
-        elif name == "pull_artifact":
-            args = {"keyword": re.search(r"swarm[0-9a-f]{32}", prompt)[0]}
-        else:
-            self.send_error(400, "unexpected tool")
-            return
         identifier = uuid4().hex
-        response = json.dumps({
-            "id": f"resp_{identifier}", "object": "response", "created_at": 1, "status": "completed",
-            "model": request["model"], "output": [{
+        choice = request.get("tool_choice")
+        if isinstance(choice, dict):
+            name = choice["name"]
+            message = request["input"][-1]["content"]
+            prompt = message if isinstance(message, str) else message[0]["text"]
+            if name == "broadcast_artifact":
+                args = json.loads(prompt.split("exact IDs: ", 1)[1])
+            elif name == "pull_artifact":
+                args = {"keyword": re.search(r"swarm[0-9a-f]{32}", prompt)[0]}
+            else:
+                self.send_error(400, "unexpected tool")
+                return
+            item = {
                 "type": "function_call", "id": f"fc_{identifier}", "call_id": f"call_{identifier}",
                 "name": name, "arguments": json.dumps(args), "status": "completed",
-            }],
+            }
+        else:
+            outputs = [item for item in request["input"] if item["type"] == "function_call_output"]
+            if len(outputs) != 1:
+                self.send_error(400, "expected one rehydrated function call output")
+                return
+            passage = json.loads(outputs[0]["output"])["passage"]
+            proof = re.search(r"proof: ([0-9a-f]{32})", passage)[1]
+            if any(proof in json.dumps(item) for item in request["input"] if item != outputs[0]):
+                self.send_error(400, "artifact proof was supplied outside the function call output")
+                return
+            item = {
+                "type": "message", "id": f"msg_{identifier}", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": proof, "annotations": []}],
+            }
+        response = json.dumps({
+            "id": f"resp_{identifier}", "object": "response", "created_at": 1, "status": "completed",
+            "model": request["model"], "output": [item],
             "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
         }).encode()
         self.send_response(200)
@@ -123,23 +139,53 @@ def smoke(gateway_binary, mailbox_binary):
             SWARM_DEMO_SENDER_TOKEN=sender, SWARM_DEMO_RECEIVER_TOKEN=receiver,
         )
         cleanup.enter_context(service([mailbox_binary], mailbox_port, root, env))
-        result = json.loads(subprocess.check_output([
-            sys.executable, str(Path(__file__).with_name("demo.py").resolve()),
-            "--gateway", gateway, "--mailbox", mailbox, "--model", "fixture", "--replay-after-append",
-        ], cwd=root, env=env, timeout=90))
+        demo = [sys.executable, str(Path(__file__).with_name("demo.py").resolve())]
+        checkpoint = root / "handoff.json"
+        sender_env = {key: value for key, value in env.items() if key != "SWARM_DEMO_RECEIVER_TOKEN"}
+        subprocess.run([
+            *demo, "--gateway", gateway, "--mailbox", mailbox, "--model", "fixture", "--prepare", str(checkpoint),
+        ], cwd=root, env=sender_env, timeout=90, check=True, stdout=subprocess.DEVNULL)
+        prepared = json.loads(checkpoint.read_text())
+        assert "receiver_conversation_id" not in prepared
+        resume = [*demo, "--receive", str(checkpoint)]
+        receiver_env = {key: value for key, value in env.items() if key != "SWARM_DEMO_SENDER_TOKEN"}
+        first = json.loads(subprocess.check_output(
+            [*resume, "--stop-after-append"], cwd=root, env=receiver_env, timeout=90,
+        ))
+        state = json.loads(checkpoint.read_text())
+        receiver_items = f"/conversations/{state['receiver_conversation_id']}/items"
+        gateway_api = API(gateway)
+        before = gateway_api.request("GET", receiver_items)["data"]
+        before_outputs = [item for item in before if item["type"] == "function_call_output"]
+        assert [item["id"] for item in before_outputs] == [first["receiver_output_item_id"]]
+        assert all(item.get("role") != "assistant" for item in before)
+        proof = re.search(r"proof: ([0-9a-f]{32})", json.loads(before_outputs[0]["output"])["passage"])[1]
+        assert proof not in checkpoint.read_text()
+        time.sleep(max(0, first["expires_at_unix_seconds"] - time.time() + 1))
+        result = json.loads(subprocess.check_output(resume, cwd=root, env=receiver_env, timeout=90))
+        assert result["message_id"] == first["message_id"]
+        assert result["receiver_output_item_id"] == first["receiver_output_item_id"]
+        assert result["receiver_answer"].strip() == proof
+        # Emulate an exit after the broker commits completion, before the worker saves its result.
+        state = json.loads(checkpoint.read_text())
+        del state["settled"]
+        save_checkpoint(checkpoint, state)
+        assert json.loads(subprocess.check_output(resume, cwd=root, env=receiver_env, timeout=90)) == result
         assert result["producer_conversation_id"] != result["receiver_conversation_id"]
-        response = API(gateway).request("GET", f"/conversations/{result['receiver_conversation_id']}/items")
-        items = [item for item in response["data"] if item["type"] == "function_call_output"]
+        history = gateway_api.request("GET", receiver_items)["data"]
+        items = [item for item in history if item["type"] == "function_call_output"]
         assert [item["id"] for item in items] == [result["receiver_output_item_id"]]
-        calls = [item["call_id"] for item in response["data"] if item["type"] == "function_call"]
+        calls = [item["call_id"] for item in history if item["type"] == "function_call"]
         assert calls == [items[0]["call_id"]]
         assert json.loads(items[0]["output"])["file_id"] == result["file_id"]
+        answers = [item for item in history if item.get("role") == "assistant"]
+        assert [item["id"] for item in answers] == [result["receiver_answer_item_id"]]
         review = API(mailbox + "/v1alpha1/swarms/demo", reviewer)
         timeline = review.request("GET", "/events")["data"]
         assert [event["kind"] for event in timeline if event["message_id"] == result["message_id"]] == [
             "message_queued", "delivery_claimed", "delivery_claimed", "delivery_completed",
         ]
-        print("PASS: two Conversations, indexed artifact, redelivery, one history output, one settlement")
+        print("PASS: receiver process restart, one function call output, artifact-derived answer, one settlement")
 
 
 if __name__ == "__main__":

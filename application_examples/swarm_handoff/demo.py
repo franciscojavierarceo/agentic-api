@@ -5,6 +5,9 @@ import argparse
 import ipaddress
 import json
 import os
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
@@ -24,6 +27,21 @@ HTTP = build_opener(ProxyHandler({}), NoRedirect())
 
 def segment(value):
     return quote(value, safe="")
+
+
+def save_checkpoint(path, checkpoint, *, create=False):
+    with NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(checkpoint, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if create:
+                os.link(temporary, path)
+            else:
+                temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 class API:
@@ -61,11 +79,12 @@ class API:
 
 
 class Conversation:
-    def __init__(self, api, model, worker):
+    def __init__(self, api, model, worker, *, conversation_id=None):
         self.api = api
         self.model = model
-        result = api.request("POST", "/conversations", {"metadata": {"worker": worker}})
-        self.id = result["id"]
+        if conversation_id is None:
+            conversation_id = api.request("POST", "/conversations", {"metadata": {"worker": worker}})["id"]
+        self.id = conversation_id
         self.items = f"/conversations/{segment(self.id)}/items"
 
     def call(self, name, description, prompt, expected):
@@ -96,32 +115,62 @@ class Conversation:
             raise RuntimeError(f"expected exactly one {name} call for this fixture")
         return calls[0]
 
-    def append_output(self, call, result):
+    def append_output(self, call_id, result):
         return self.api.request(
             "POST", self.items,
-            {"items": [{"type": "function_call_output", "call_id": call["call_id"], "output": json.dumps(result)}]},
+            {"items": [{"type": "function_call_output", "call_id": call_id, "output": json.dumps(result)}]},
         )
 
-    def find_output(self, correlation):
-        matches = []
+    def history(self):
         query = {"limit": 20, "order": "desc"}
         while True:
             page = self.api.request("GET", f"{self.items}?{urlencode(query)}")
-            for item in page["data"]:
-                if item["type"] != "function_call_output" or not isinstance(item["output"], str):
-                    continue
-                try:
-                    result = json.loads(item["output"])
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(result, dict) and result.get("swarm_delivery") == correlation:
-                    matches.append(item)
+            yield from page["data"]
             if not page["has_more"]:
                 break
             query["after"] = page["last_id"]
+
+    def find_output(self, correlation, call_id):
+        matches = []
+        for item in self.history():
+            if item["type"] != "function_call_output" or item["call_id"] != call_id:
+                continue
+            try:
+                result = json.loads(item["output"])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(result, dict) and result.get("swarm_delivery") == correlation:
+                matches.append(item)
         if len(matches) > 1:
             raise RuntimeError("multiple history items for the same swarm delivery")
         return matches[0] if matches else None
+
+    def finish(self, proof):
+        existing = [item for item in self.history() if assistant_text(item).strip() == proof]
+        if len(existing) > 1:
+            raise RuntimeError("multiple receiver answers for the same artifact")
+        if existing:
+            return existing[0]
+        result = self.api.request("POST", "/responses", {
+            "model": self.model,
+            "conversation": self.id,
+            "input": "Read the retrieved passage in your pull_artifact function call output. "
+                     "Return only the 32 lowercase hexadecimal characters that follow 'proof:' in the passage. "
+                     "Do not add quotes, Markdown, or any other text.",
+            "tool_choice": "none",
+            "temperature": 0,
+            "max_output_tokens": 512,
+        })
+        answers = [item for item in result["output"] if assistant_text(item).strip() == proof]
+        if result["status"] != "completed" or len(answers) != 1:
+            raise RuntimeError("receiver model did not return the proof from the artifact")
+        return answers[0]
+
+
+def assistant_text(item):
+    if item["type"] == "message" and item["role"] == "assistant":
+        return "".join(part["text"] for part in item["content"] if part["type"] == "output_text")
+    return ""
 
 
 def upload(api, keyword, proof):
@@ -156,23 +205,28 @@ def publish(sender, worker, reference, key):
     receipt = sender.request(
         "POST", "/broadcasts", {"content": json.dumps(json.loads(call["arguments"]), sort_keys=True)}, key=key
     )
-    worker.append_output(call, {"broadcast_id": receipt["id"]})
+    worker.append_output(call["call_id"], {"broadcast_id": receipt["id"]})
     return receipt
 
 
-def record(receiver, worker, call, swarm, keyword):
-    delivery = receiver.request("POST", "/deliveries/claim", {})
-    if delivery is None:
-        raise RuntimeError("no delivery for the receiver")
-    message = delivery["message"]
-    marker = {"swarm": swarm, "message_id": message["id"], "conversation_id": worker.id}
-    item = worker.find_output(marker)
+def record(worker, message, checkpoint):
+    marker = {"swarm": checkpoint["swarm"], "message_id": message["id"], "conversation_id": worker.id}
+    call_id = checkpoint["receiver_call_id"]
+    item = worker.find_output(marker, call_id)
+    reference = json.loads(message["content"])
+    if reference != checkpoint["reference"]:
+        raise RuntimeError("delivery did not contain the published reference")
     if item is None:
-        reference = json.loads(message["content"])
-        passage = retrieve(worker.api, reference, keyword)
+        passage = retrieve(worker.api, reference, checkpoint["keyword"])
         result = {"swarm_delivery": marker, "file_id": reference["file_id"], "passage": passage}
-        item, = worker.append_output(call, result)["data"]
-    return delivery, item
+    else:
+        result = json.loads(item["output"])
+    match = re.fullmatch(rf"{re.escape(checkpoint['keyword'])} proof: ([0-9a-f]{{32}})", result["passage"].strip())
+    if result["file_id"] != reference["file_id"] or match is None:
+        raise RuntimeError("function call output does not carry the referenced artifact proof")
+    if item is None:
+        item, = worker.append_output(call_id, result)["data"]
+    return item, match[1]
 
 
 def complete(receiver, delivery):
@@ -182,40 +236,81 @@ def complete(receiver, delivery):
     )
 
 
-def run(gateway, sender, receiver, args):
+def prepare(gateway, sender, model, swarm, mailbox):
     keyword, proof = "swarm" + uuid4().hex, uuid4().hex
-    producer = Conversation(gateway, args.model, "worker-a")
-    consumer = Conversation(gateway, args.model, "worker-b")
+    producer = Conversation(gateway, model, "worker-a")
     reference = upload(gateway, keyword, proof)
     broadcast = publish(sender, producer, reference, keyword)
-    call = consumer.call(
-        "pull_artifact", "Claim the pending artifact reference and search for this keyword.",
-        "Call pull_artifact with these exact arguments: " + json.dumps({"keyword": keyword}), {"keyword": keyword},
-    )
-    keyword = json.loads(call["arguments"])["keyword"]
-    prior = None
-    if args.replay_after_append:
-        # Leave the first lease unacknowledged, emulating an exit after the append commits.
-        prior, _ = record(receiver, consumer, call, args.swarm, keyword)
-        time.sleep(max(0, prior["expires_at_unix_seconds"] - time.time() + 1))
-    delivery, item = record(receiver, consumer, call, args.swarm, keyword)
-    if prior is not None and (
-        delivery["message"]["id"] != prior["message"]["id"] or delivery["receipt"] == prior["receipt"]
-    ):
-        raise RuntimeError("expected a fresh receipt for the same delivery")
-    if delivery["message"]["broadcast_id"] != broadcast["id"] or proof not in json.loads(item["output"])["passage"]:
-        raise RuntimeError("receiver did not retrieve the sender's artifact")
-    settlement = complete(receiver, delivery)
-    if complete(receiver, delivery) != settlement or receiver.request("POST", "/deliveries/claim", {}) is not None:
-        raise RuntimeError("completion replay or receiver queue is inconsistent")
     return {
         "broadcast_id": broadcast["id"],
-        **settlement,
         "producer_conversation_id": producer.id,
-        "receiver_conversation_id": consumer.id,
-        "receiver_output_item_id": item["id"],
-        **reference,
+        "reference": reference,
+        "keyword": keyword,
+        "model": model,
+        "swarm": swarm,
+        "gateway": gateway.base,
+        "mailbox": mailbox,
     }
+
+
+def claim(receiver, checkpoint):
+    delivery = receiver.request("POST", "/deliveries/claim", {})
+    if delivery is not None and delivery["message"]["broadcast_id"] != checkpoint["broadcast_id"]:
+        raise RuntimeError("receiver queue contains an unexpected broadcast")
+    return delivery
+
+
+def receive(gateway, receiver, checkpoint, *, path=None, stop_after_append=False):
+    if "settled" in checkpoint:
+        return checkpoint["settled"]
+    worker = Conversation(
+        gateway, checkpoint["model"], "worker-b", conversation_id=checkpoint.get("receiver_conversation_id"),
+    )
+    if "receiver_call_id" not in checkpoint:
+        arguments = {"keyword": checkpoint["keyword"]}
+        call = worker.call(
+            "pull_artifact", "Claim the pending artifact reference and search for this keyword.",
+            "Call pull_artifact with these exact arguments: " + json.dumps(arguments), arguments,
+        )
+        checkpoint.update(receiver_conversation_id=worker.id, receiver_call_id=call["call_id"])
+        if path is not None:
+            save_checkpoint(path, checkpoint)
+    delivery = claim(receiver, checkpoint)
+    if delivery is None:
+        # The broker can replay a completion whose response was lost after the commit.
+        delivery = checkpoint.get("delivery")
+    if delivery is None:
+        raise RuntimeError("no delivery for the receiver")
+    item, proof = record(worker, delivery["message"], checkpoint)
+    if stop_after_append:
+        return {
+            "message_id": delivery["message"]["id"],
+            "receiver_output_item_id": item["id"],
+            "expires_at_unix_seconds": delivery["expires_at_unix_seconds"],
+        }
+    answer = worker.finish(proof)
+    # Inference can take longer than the first lease. The same worker attempt can re-claim it.
+    delivery = claim(receiver, checkpoint) or delivery
+    if path is not None:
+        checkpoint["delivery"] = delivery
+        save_checkpoint(path, checkpoint)
+    settlement = complete(receiver, delivery)
+    if complete(receiver, delivery) != settlement:
+        raise RuntimeError("completion replay is inconsistent")
+    result = {
+        "broadcast_id": checkpoint["broadcast_id"],
+        **settlement,
+        "producer_conversation_id": checkpoint["producer_conversation_id"],
+        "receiver_conversation_id": worker.id,
+        "receiver_output_item_id": item["id"],
+        "receiver_answer_item_id": answer["id"],
+        "receiver_answer": assistant_text(answer),
+        **checkpoint["reference"],
+    }
+    if path is not None:
+        checkpoint["settled"] = result
+        save_checkpoint(path, checkpoint)
+    return result
 
 
 def main():
@@ -223,14 +318,40 @@ def main():
     parser.add_argument("--gateway", default="http://127.0.0.1:3000/v1")
     parser.add_argument("--mailbox", default="http://127.0.0.1:8089")
     parser.add_argument("--swarm", default="demo")
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--replay-after-append", action="store_true", help="wait for one lease expiry and recover")
+    parser.add_argument("--model")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", type=Path, metavar="CHECKPOINT", help="publish once and save receiver state")
+    mode.add_argument("--receive", type=Path, metavar="CHECKPOINT", help="receive or resume from saved state")
+    mode.add_argument("--replay-after-append", action="store_true", help="wait for one lease expiry and recover in place")
+    parser.add_argument("--stop-after-append", action="store_true", help="exit after the function call output commits")
     args = parser.parse_args()
+    if args.stop_after_append and not args.receive:
+        parser.error("--stop-after-append requires --receive")
+    if args.receive:
+        checkpoint = json.loads(args.receive.read_text(encoding="utf-8"))
+        gateway = API(checkpoint["gateway"], os.environ.get("SWARM_DEMO_GATEWAY_TOKEN"))
+        receiver = API(checkpoint["mailbox"], os.environ["SWARM_DEMO_RECEIVER_TOKEN"])
+        result = receive(gateway, receiver, checkpoint, path=args.receive, stop_after_append=args.stop_after_append)
+        print(json.dumps(result, indent=2))
+        return
+
+    if not args.model:
+        parser.error("provide --model to start a new handoff")
+    if args.prepare and args.prepare.exists():
+        parser.error("checkpoint already exists")
     gateway = API(args.gateway, os.environ.get("SWARM_DEMO_GATEWAY_TOKEN"))
     mailbox = f"{args.mailbox.rstrip('/')}/v1alpha1/swarms/{segment(args.swarm)}"
     sender = API(mailbox, os.environ["SWARM_DEMO_SENDER_TOKEN"])
+    checkpoint = prepare(gateway, sender, args.model, args.swarm, mailbox)
+    if args.prepare:
+        save_checkpoint(args.prepare, checkpoint, create=True)
+        print(json.dumps({"broadcast_id": checkpoint["broadcast_id"], "checkpoint": str(args.prepare)}, indent=2))
+        return
     receiver = API(mailbox, os.environ["SWARM_DEMO_RECEIVER_TOKEN"])
-    print(json.dumps(run(gateway, sender, receiver, args), indent=2))
+    if args.replay_after_append:
+        first = receive(gateway, receiver, checkpoint, stop_after_append=True)
+        time.sleep(max(0, first["expires_at_unix_seconds"] - time.time() + 1))
+    print(json.dumps(receive(gateway, receiver, checkpoint), indent=2))
 
 
 if __name__ == "__main__":
