@@ -97,6 +97,12 @@ jobs:
           cargo build --locked -p agentic-server --bin agentic-server
           "${RUNNER_TEMP}/openai-file-client/bin/python" scripts/tests/openai-file-search-client-test.py
 
+      - name: Exercise concurrent swarm artifact handoffs
+        run: |
+          cargo build --locked -p agentic-server --bin agentic-server --example swarm_mailbox_alpha
+          python3 -B application_examples/swarm_handoff/test_demo.py \
+            target/debug/agentic-server target/debug/examples/swarm_mailbox_alpha --receivers 8
+
       - name: Verify SQLite vector provider
         run: |
           curl --fail --location --silent --show-error \

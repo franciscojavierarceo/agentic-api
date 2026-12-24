@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
 from tempfile import NamedTemporaryFile
@@ -197,7 +198,17 @@ def upload(api, keyword, proof):
 
 def retrieve(api, reference, keyword):
     store = segment(reference["vector_store_id"])
-    results = api.request("POST", f"/vector_stores/{store}/search", {"query": keyword, "search_mode": "keyword"})
+    # A broadcast can temporarily exhaust the gateway's file search permits.
+    # Retry just this read, with jitter so the receivers do not retry in lockstep.
+    retries = 5
+    for attempt in range(retries + 1):
+        try:
+            results = api.request("POST", f"/vector_stores/{store}/search", {"query": keyword, "search_mode": "keyword"})
+            break
+        except RequestError as error:
+            if error.status != 503 or attempt == retries:
+                raise
+            time.sleep(random.uniform(0.025, 0.05) * 2**attempt)
     for result in results["data"]:
         if result["file_id"] == reference["file_id"]:
             for content in result["content"]:
@@ -261,7 +272,8 @@ def prepare(gateway, sender, model, swarm, mailbox):
 
 
 def claim(receiver, checkpoint):
-    delivery = receiver.request("POST", "/deliveries/claim", {})
+    query = urlencode({"expected_broadcast_id": checkpoint["broadcast_id"]})
+    delivery = receiver.request("POST", f"/deliveries/claim?{query}", {})
     if delivery is None:
         raise RuntimeError("no delivery for the receiver")
     if delivery["message"].get("broadcast_id") != checkpoint["broadcast_id"]:
@@ -273,7 +285,8 @@ def receive(gateway, receiver, checkpoint, *, path=None, stop_after_append=False
     if "settled" in checkpoint:
         return checkpoint["settled"]
     worker = Conversation(
-        gateway, checkpoint["model"], "worker-b", conversation_id=checkpoint.get("receiver_conversation_id"),
+        gateway, checkpoint["model"], os.environ.get("SWARM_DEMO_RECEIVER_ID", "worker-b"),
+        conversation_id=checkpoint.get("receiver_conversation_id"),
     )
     if "receiver_call_id" not in checkpoint:
         arguments = {"keyword": checkpoint["keyword"]}
@@ -344,6 +357,8 @@ def main():
     args = parser.parse_args()
     if args.stop_after_append and not args.receive:
         parser.error("--stop-after-append requires --receive")
+    if not args.prepare and not os.environ.get("SWARM_DEMO_RECEIVER_TOKEN", "").strip():
+        parser.error("SWARM_DEMO_RECEIVER_TOKEN is required to receive a handoff")
     if args.receive:
         checkpoint = json.loads(args.receive.read_text(encoding="utf-8"))
         if not isinstance(checkpoint, dict):
@@ -358,6 +373,8 @@ def main():
         parser.error("provide --model to start a new handoff")
     if args.prepare and args.prepare.exists():
         parser.error("checkpoint already exists")
+    if not os.environ.get("SWARM_DEMO_SENDER_TOKEN", "").strip():
+        parser.error("SWARM_DEMO_SENDER_TOKEN is required to publish a handoff")
     gateway = API(args.gateway, os.environ.get("SWARM_DEMO_GATEWAY_TOKEN"))
     mailbox = f"{args.mailbox.rstrip('/')}/v1alpha1/swarms/{segment(args.swarm)}"
     sender = API(mailbox, os.environ["SWARM_DEMO_SENDER_TOKEN"])

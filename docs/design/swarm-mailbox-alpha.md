@@ -47,8 +47,9 @@ polling, or start an agent turn.
 
 As an example, a future harness adapter could expose `send_message({target, message})` as a normal Open Responses function tool. Its handler
 would translate to REST, provide credentials and a stable retry key, and return the mailbox message ID in the
-function call output linked by `call_id`. Sending only enqueues work; it does not start a turn. The broker does not implement this wrapper or `followup_task`; there is no dependency on MCP, gRPC, Codex trace labels, or the
-OpenAI Responses Multi-agent beta item schema.
+function call output linked by `call_id`. Sending only enqueues work. The broker does not implement this wrapper
+or start agent turns. It has no dependency on MCP, gRPC, Codex trace labels or the OpenAI Responses
+Multi-agent beta item schema.
 
 ## Running the example
 
@@ -99,7 +100,7 @@ and message sizes, per-swarm pending count and page size; the message and event 
 contain plaintext message content: keep the directory private.
 
 The [artifact handoff example](../../application_examples/swarm_handoff/README.md) shows how a harness builds on these
-routes with two client-executed function tools, separate Conversations, and Files/vector store search.
+routes with two client-executed function tools, separate conversations and vector store search.
 
 Not included in the broker: a shared PostgreSQL backend, Kubernetes deployment, agent registration and controller
 lifecycle, tenant auth and policy, retention, or cross-harness interoperability. Under #564, add and verify the
