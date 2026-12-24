@@ -4,12 +4,13 @@ use axum::{
     http::{Request, StatusCode},
 };
 use serde::de::DeserializeOwned;
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use agentic_core::types::swarm_alpha::{Completed, Delivery, EventPage, Message};
+use agentic_core::types::swarm_alpha::{BroadcastReceipt, Completed, Delivery, EventPage, Message};
 
-use crate::{AgentConfiguration, Configuration, Service, router};
+use crate::{AgentConfiguration, Configuration, Service, router, serve};
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -124,8 +125,8 @@ async fn round_trip_without_observer_side_effect_and_lost_response_retry() {
     let database = Database::new();
     let app = router(Service::new(config(1), &database.url()).await.unwrap());
     let message = send(&app, StatusCode::CREATED).await;
-    let replay = send(&app, StatusCode::OK).await;
-    assert_eq!(message.id, replay.id);
+    let duplicate = send(&app, StatusCode::OK).await;
+    assert_eq!(message.id, duplicate.id);
     assert_eq!(message.author, "a");
     let detail = format!("messages/{}", message.id);
     assert_eq!(call(&app, "GET", &detail, A, None, "").await.0, StatusCode::FORBIDDEN);
@@ -180,6 +181,11 @@ async fn durable_generation_fences_old_broker_and_old_delivery() {
         call(&replaced, "POST", "deliveries/claim", B, None, "").await.0,
         StatusCode::FORBIDDEN
     );
+    // A replacement can replay completed work but must re-claim pending work.
+    assert_eq!(
+        call(&replaced, "POST", &path, C, Some("done"), &stale).await.0,
+        StatusCode::CONFLICT
+    );
     let new = claim(&replaced, C).await;
     assert_eq!(new.message.id, message.id);
     assert_ne!(new.receipt, old.receipt);
@@ -192,6 +198,24 @@ async fn durable_generation_fences_old_broker_and_old_delivery() {
         call(&replaced, "POST", &path, C, Some("done"), &body).await.0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn failed_bind_preserves_active_worker_generation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let database = Database::new();
+    let app = router(Service::new(config(1), &database.url()).await.unwrap());
+    send(&app, StatusCode::CREATED).await;
+    let active = claim(&app, B).await;
+
+    let error = serve(listener.local_addr().unwrap(), config(2), &database.url())
+        .await
+        .expect_err("the original listener owns the port");
+    assert_eq!(
+        error.downcast::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    assert_eq!(claim(&app, B).await.receipt, active.receipt);
 }
 
 #[tokio::test]
@@ -232,3 +256,57 @@ async fn unsuccessful_completion_rolls_back_reply_and_events() {
 
 #[path = "tests/broadcast.rs"]
 mod broadcast;
+
+#[tokio::test]
+async fn replacement_can_replay_only_an_exact_settled_completion() {
+    let database = Database::new();
+    let app = router(Service::new(config(1), &database.url()).await.unwrap());
+    let message = send(&app, StatusCode::CREATED).await;
+    let lease = claim(&app, B).await;
+    let path = format!("messages/{}/complete", message.id);
+    let body = format!(r#"{{"receipt":"{}","reply":"done"}}"#, lease.receipt);
+    let settled: Completed = parse(call(&app, "POST", &path, B, Some("done"), &body).await, StatusCode::OK);
+    let before = get_events(&app, 0).await;
+    let replacement = router(Service::new(config(2), &database.url()).await.unwrap());
+    let replay: Completed = parse(
+        call(&replacement, "POST", &path, C, Some("done"), &body).await,
+        StatusCode::OK,
+    );
+    assert_eq!(settled.reply_message_id, replay.reply_message_id);
+    assert_eq!(
+        call(&app, "POST", &path, B, Some("done"), &body).await.0,
+        StatusCode::CONFLICT
+    );
+    for (key, payload) in [
+        ("other", body.clone()),
+        ("done", body.replace("done", "changed")),
+        ("done", body.replace(&lease.receipt, "wrong")),
+    ] {
+        assert_eq!(
+            call(&replacement, "POST", &path, C, Some(key), &payload).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert!(get_events(&replacement, before.next_cursor).await.data.is_empty());
+}
+
+#[tokio::test]
+async fn guarded_claim_does_not_lease_unrelated_work_or_skip_the_head() {
+    let database = Database::new();
+    let app = router(Service::new(config(1), &database.url()).await.unwrap());
+    let direct = send(&app, StatusCode::CREATED).await;
+    let later: BroadcastReceipt = parse(
+        call(&app, "POST", "broadcasts", A, Some("next"), r#"{"content":"later"}"#).await,
+        StatusCode::CREATED,
+    );
+    let guarded = format!("deliveries/claim?expected_broadcast_id={}", later.id);
+    assert_eq!(call(&app, "POST", &guarded, B, None, "").await.0, StatusCode::CONFLICT);
+    assert_eq!(get_events(&app, 0).await.data.len(), 2);
+    let first = claim(&app, B).await;
+    assert_eq!(first.message.id, direct.id);
+    let path = format!("messages/{}/complete", direct.id);
+    let body = format!(r#"{{"receipt":"{}"}}"#, first.receipt);
+    assert_eq!(call(&app, "POST", &path, B, Some("ack"), &body).await.0, StatusCode::OK);
+    let second: Delivery = parse(call(&app, "POST", &guarded, B, None, "").await, StatusCode::OK);
+    assert_eq!(second.message.broadcast_id, Some(later.id));
+}
