@@ -48,7 +48,9 @@ python3 /path/to/agentic-api/application_examples/swarm_handoff/demo.py \
 ```
 
 The new process checks the receiver's history before writing a function call output again. It can also recover
-a saved model answer and replay a completion with the last saved receipt. Keep one receiver process per checkpoint.
+a saved model answer. If the receiver saved a receipt before exiting, it retries completion with that receipt
+before claiming more work. This leaves later messages queued when only the completion response was lost.
+Keep one receiver process per checkpoint.
 If a request is still in flight during restart, the history read can race that request. Recovery begins after the
 producer successfully writes its checkpoint and assumes the same gateway, broker, and receiver attempt.
 
@@ -62,8 +64,9 @@ Build both processes, then run the smoke test. It starts a clean gateway and bro
 inference responses. It starts separate producer and receiver processes, lets the receiver exit after a confirmed
 append, waits for lease expiry, and starts a new receiver. It verifies real Files ingestion, keyword search,
 conversation persistence and redelivery, with one function call output, one artifact-derived answer, and one
-settlement. The test also replays completion with the saved receipt after discarding the cached settlement. The
-inference fixture reads the verification string from the rehydrated function call output and rejects it if it
+settlement. The test checks that an invalid receiver token fails before the next model turn. It also queues a
+direct follow-up, discards the cached settlement, and verifies that replay leaves the follow-up unclaimed.
+The inference fixture reads the verification string from the rehydrated function call output and rejects it if it
 appears elsewhere in the input.
 
 ```sh

@@ -161,6 +161,16 @@ def smoke(gateway_binary, mailbox_binary):
         assert all(item.get("role") != "assistant" for item in before)
         proof = re.search(r"proof: ([0-9a-f]{32})", json.loads(before_outputs[0]["output"])["passage"])[1]
         assert proof not in checkpoint.read_text()
+        # An unrecognized receiver must fail before running another model turn.
+        invalid_token = secrets.token_hex(32)
+        denied = subprocess.run(
+            resume, cwd=root, env={**receiver_env, "SWARM_DEMO_RECEIVER_TOKEN": invalid_token},
+            timeout=10, capture_output=True, text=True,
+        )
+        assert denied.returncode != 0 and not denied.stdout
+        assert denied.stderr.strip() == "Swarm handoff failed: POST /deliveries/claim returned HTTP 403"
+        assert json.loads(checkpoint.read_text()) == state
+        assert gateway_api.request("GET", receiver_items)["data"] == before
         time.sleep(max(0, first["expires_at_unix_seconds"] - time.time() + 1))
         result = json.loads(subprocess.check_output(resume, cwd=root, env=receiver_env, timeout=90))
         assert result["message_id"] == first["message_id"]
@@ -168,6 +178,11 @@ def smoke(gateway_binary, mailbox_binary):
         assert result["receiver_answer"].strip() == proof
         # Emulate an exit after the broker commits completion, before the worker saves its result.
         state = json.loads(checkpoint.read_text())
+        # A later directed task must remain untouched when retrying this broadcast.
+        mailbox_url = mailbox + "/v1alpha1/swarms/demo"
+        followup = API(mailbox_url, sender).request(
+            "POST", "/messages", {"recipient": "worker-b", "content": "next task"}, key="followup",
+        )
         del state["settled"]
         save_checkpoint(checkpoint, state)
         assert json.loads(subprocess.check_output(resume, cwd=root, env=receiver_env, timeout=90)) == result
@@ -185,7 +200,8 @@ def smoke(gateway_binary, mailbox_binary):
         assert [event["kind"] for event in timeline if event["message_id"] == result["message_id"]] == [
             "message_queued", "delivery_claimed", "delivery_claimed", "delivery_completed",
         ]
-        print("PASS: receiver process restart, one function call output, artifact-derived answer, one settlement")
+        assert [event["kind"] for event in timeline if event["message_id"] == followup["id"]] == ["message_queued"]
+        print("PASS: denied access, restart, one output, verified answer, one settlement, follow-up still queued")
 
 
 if __name__ == "__main__":

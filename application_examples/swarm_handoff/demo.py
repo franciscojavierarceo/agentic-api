@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from tempfile import NamedTemporaryFile
 import time
 from urllib.error import HTTPError
@@ -44,6 +45,12 @@ def save_checkpoint(path, checkpoint, *, create=False):
             temporary.unlink(missing_ok=True)
 
 
+class RequestError(RuntimeError):
+    def __init__(self, method, path, status):
+        self.status = status
+        super().__init__(f"{method} {path.split('?')[0]} returned HTTP {status}")
+
+
 class API:
     def __init__(self, base, token=None):
         parsed = urlsplit(base)
@@ -75,7 +82,7 @@ class API:
                 return None if response.status == 204 else json.load(response)
         except HTTPError as error:
             error.close()
-            raise RuntimeError(f"{method} {path.split('?')[0]} returned HTTP {error.code}") from None
+            raise RequestError(method, path, error.code) from None
 
 
 class Conversation:
@@ -255,7 +262,9 @@ def prepare(gateway, sender, model, swarm, mailbox):
 
 def claim(receiver, checkpoint):
     delivery = receiver.request("POST", "/deliveries/claim", {})
-    if delivery is not None and delivery["message"]["broadcast_id"] != checkpoint["broadcast_id"]:
+    if delivery is None:
+        raise RuntimeError("no delivery for the receiver")
+    if delivery["message"].get("broadcast_id") != checkpoint["broadcast_id"]:
         raise RuntimeError("receiver queue contains an unexpected broadcast")
     return delivery
 
@@ -275,12 +284,9 @@ def receive(gateway, receiver, checkpoint, *, path=None, stop_after_append=False
         checkpoint.update(receiver_conversation_id=worker.id, receiver_call_id=call["call_id"])
         if path is not None:
             save_checkpoint(path, checkpoint)
-    delivery = claim(receiver, checkpoint)
-    if delivery is None:
-        # The broker can replay a completion whose response was lost after the commit.
-        delivery = checkpoint.get("delivery")
-    if delivery is None:
-        raise RuntimeError("no delivery for the receiver")
+    # A saved receipt can refer to an already settled message. Claiming first
+    # would lease the next task and break recovery of the original completion.
+    delivery = checkpoint.get("delivery") or claim(receiver, checkpoint)
     item, proof = record(worker, delivery["message"], checkpoint)
     if stop_after_append:
         return {
@@ -289,12 +295,23 @@ def receive(gateway, receiver, checkpoint, *, path=None, stop_after_append=False
             "expires_at_unix_seconds": delivery["expires_at_unix_seconds"],
         }
     answer = worker.finish(proof)
-    # Inference can take longer than the first lease. The same worker attempt can re-claim it.
-    delivery = claim(receiver, checkpoint) or delivery
-    if path is not None:
+    if path is not None and "delivery" not in checkpoint:
         checkpoint["delivery"] = delivery
         save_checkpoint(path, checkpoint)
-    settlement = complete(receiver, delivery)
+    try:
+        settlement = complete(receiver, delivery)
+    except RequestError as error:
+        if error.status != 409:
+            raise
+        # Inference or a restart can outlast a lease. Retry only the same message.
+        renewed = claim(receiver, checkpoint)
+        if renewed["message"]["id"] != delivery["message"]["id"] or renewed["receipt"] == delivery["receipt"]:
+            raise
+        delivery = renewed
+        if path is not None:
+            checkpoint["delivery"] = delivery
+            save_checkpoint(path, checkpoint)
+        settlement = complete(receiver, delivery)
     if complete(receiver, delivery) != settlement:
         raise RuntimeError("completion replay is inconsistent")
     result = {
@@ -329,6 +346,8 @@ def main():
         parser.error("--stop-after-append requires --receive")
     if args.receive:
         checkpoint = json.loads(args.receive.read_text(encoding="utf-8"))
+        if not isinstance(checkpoint, dict):
+            parser.error("expected a JSON object in the receiver checkpoint")
         gateway = API(checkpoint["gateway"], os.environ.get("SWARM_DEMO_GATEWAY_TOKEN"))
         receiver = API(checkpoint["mailbox"], os.environ["SWARM_DEMO_RECEIVER_TOKEN"])
         result = receive(gateway, receiver, checkpoint, path=args.receive, stop_after_append=args.stop_after_append)
@@ -355,4 +374,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyError as error:
+        sys.exit(f"Missing required setting or field: {error.args[0]}")
+    except (RuntimeError, ValueError, OSError) as error:
+        sys.exit(f"Swarm handoff failed: {error}")
